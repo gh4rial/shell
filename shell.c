@@ -40,10 +40,37 @@ typedef struct {
     enum {
         PATH_SEARCH_OK,
         PATH_SEARCH_ERROR,
-        PATH_SEARCH_FILE_NOT_FOUND
+        PATH_SEARCH_FILE_NOT_FOUND,
+        PATH_SEARCH_PATH_BUF_TOO_SMALL,
     } pss;
-    char *app_path;
+    size_t required_path_size;
+    const char *app_path; // borrowed pointer
 } Path_Search_Result;
+
+Path_Search_Result search_app_in_path_win32(const char *app_name, char *path_buf, size_t path_buf_size)
+{
+    Path_Search_Result result = {0};
+    DWORD path_size = SearchPathA(NULL, app_name, ".exe", path_buf_size, path_buf, NULL);
+    if (!path_size) {
+        DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            print_win32_error("SearchPathA", error);
+            result.pss = PATH_SEARCH_ERROR;
+            return result;
+        }
+        result.pss = PATH_SEARCH_FILE_NOT_FOUND;
+        return result;
+    } else if (path_size > path_buf_size) {
+        result.pss = PATH_SEARCH_PATH_BUF_TOO_SMALL;
+        result.required_path_size = path_size;
+        return result;
+    }
+
+    result.pss = PATH_SEARCH_OK;
+    result.app_path = path_buf;
+
+    return result;
+}
 
 Path_Search_Result search_app_in_path(const char *app_name, String_Array path_dirs)
 {
@@ -162,6 +189,7 @@ int main(void)
     String_Array sa = {0};
     String_Array path_dirs = {0};
     Path_Search_Result path_result = {0};
+    char *path_heap_buf = NULL;
 
     char *path;
     if (!(path = getenv("PATH"))) {
@@ -198,42 +226,58 @@ int main(void)
             goto cleanup;
         }
 
-        path_result = search_app_in_path(sa.items[0], path_dirs);
+        //path_result = search_app_in_path(sa.items[0], path_dirs);
+
+        char path_stack_buf[512];
+        char *path_buf = path_stack_buf;
+        size_t path_buf_size = sizeof path_stack_buf;
+
+        for (;;) {
+            path_result = search_app_in_path_win32(sa.items[0], path_buf, path_buf_size);
+
+            if (path_result.pss != PATH_SEARCH_PATH_BUF_TOO_SMALL) {
+                break;
+            }
+
+            char *new_buf = realloc(path_heap_buf, path_result.required_path_size);
+            if (!new_buf) {
+                perror("realloc");
+                goto cleanup;
+            }
+
+            path_heap_buf = new_buf;
+            path_buf = path_heap_buf;
+            path_buf_size = path_result.required_path_size;
+        }
+
         switch (path_result.pss) {
             case PATH_SEARCH_OK:
-                {
-                    DWORD binary_type;
-                    if (!GetBinaryType(path_result.app_path, &binary_type)) {
-                        print_last_error("GetBinaryType");
-                        goto cleanup;
-                    }
+                if (!CreateProcessA(
+                            path_result.app_path,
+                            buf,
+                            NULL,
+                            NULL,
+                            FALSE,
+                            0,
+                            NULL,
+                            NULL,
+                            &si,
+                            &pi)) {
+                    print_last_error("CreateProcess");
+                    goto cleanup;
+                }
 
-                    if (!CreateProcessA(
-                                path_result.app_path,
-                                buf,
-                                NULL,
-                                NULL,
-                                FALSE,
-                                0,
-                                NULL,
-                                NULL,
-                                &si,
-                                &pi)) {
-                        print_last_error("CreateProcess");
-                        goto cleanup;
-                    }
-
-                    free(path_result.app_path);
-                    WaitForSingleObject(pi.hProcess, INFINITE);
-                    CloseHandle(pi.hProcess);
-                    CloseHandle(pi.hThread);
-                } break;
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+                break;
             case PATH_SEARCH_ERROR:
-                fprintf(stderr, "search_app_in_path: Could not resolve path\n");
+                fprintf(stderr, "search_app_in_path_win32: Could not resolve path\n");
                 goto cleanup;
             case PATH_SEARCH_FILE_NOT_FOUND:
                 fprintf(stderr, "Error: '%s': could not find file\n", sa.items[0]);
                 break;
+            case PATH_SEARCH_PATH_BUF_TOO_SMALL:
             default:
                 assert(false && "unreachable");
         }
@@ -249,9 +293,7 @@ int main(void)
     exit_status = 0;
 
 cleanup:
-    if (path_result.app_path) {
-        free(path_result.app_path);
-    }
+    free(path_heap_buf);
     sa_free(&path_dirs);
     sa_free(&sa);
 
