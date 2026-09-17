@@ -5,11 +5,127 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define DEFAULT_PATH_BUF_SIZE 128
+#define DEFAULT_STRING_CAPACITY 32
+#define MAX_CMD_ARGS 64
+
 typedef struct {
     char **items;
-    size_t size;
-    size_t capacity;
+    size_t len;
+    size_t cap;
 } String_Array;
+
+typedef struct {
+    const char *data;
+    size_t len;
+} String_View;
+
+typedef struct {
+    char *data;
+    size_t len;
+    size_t cap;
+} String;
+
+String_View string_as_string_view(String str)
+{
+    String_View result = {0};
+    result.data = str.data;
+    result.len = str.len;
+    return result;
+}
+
+String string_from_parts(char *data, size_t len)
+{
+    String str = {0};
+    str.data = data;
+    str.len = len;
+    str.cap = len;
+    return str;
+}
+
+String string_from_cstr(char *data)
+{
+    return string_from_parts(data, strlen(data));
+}
+
+void string_reserve(String *str, size_t additional)
+{
+    size_t required = str->len + additional + 1;
+
+    if (required <= str->cap) {
+        return;
+    }
+
+    size_t new_cap = (str->cap) ? str->cap : DEFAULT_STRING_CAPACITY;
+    while (required > new_cap) {
+        new_cap *= 2;
+    }
+
+    char *new_data = realloc(str->data, new_cap);
+    if (!new_data) {
+        perror("realloc");
+        assert(false);
+    }
+
+    str->data = new_data;
+    str->cap = new_cap;
+}
+
+void string_append(String *str, char ch)
+{
+    string_reserve(str, 1);
+    str->data[str->len++] = ch;
+    str->data[str->len] = '\0';
+}
+
+void string_append_many(String *str, const char *append, size_t len)
+{
+    string_reserve(str, len);
+    memcpy(&str->data[str->len], append, len);
+    str->len += len;
+    str->data[str->len] = '\0';
+}
+
+void string_append_cstr(String *str, const char *cstr)
+{
+    string_append_many(str, cstr, strlen(cstr));
+}
+
+void string_append_string(String *str, String append)
+{
+    string_append_many(str, append.data, append.len);
+}
+
+String_View string_view_peek_till(String_View full, char till)
+{
+    String_View result = {0};
+    result.data = full.data;
+    size_t i = 0;
+    for (; i < full.len; i++) {
+        if (full.data[i] == till) {
+            break;
+        }
+    }
+    result.len = i;
+    return result;
+}
+
+String_View string_view_take_word(String_View *full)
+{
+    String_View result = {0};
+
+    result.data = full->data;
+    size_t i = 0;
+    for (; i < full->len; i++) {
+        if (full->data[i] == ' ') {
+            break;
+        }
+    }
+    result.len = i;
+    full->data += i;
+    full->len -= i;
+    return result;
+}
 
 void print_win32_error(const char *operation, DWORD error)
 {
@@ -78,7 +194,7 @@ Path_Search_Result search_app_in_path(const char *app_name, String_Array path_di
     char *full_path = NULL;
 
     size_t app_name_len = strlen(app_name);
-    for (size_t i = 0; i < path_dirs.size; i++) {
+    for (size_t i = 0; i < path_dirs.len; i++) {
         size_t path_dir_len = strlen(path_dirs.items[i]);
 
         // one for the path separator ('\\') and one for the NUL terminator
@@ -118,32 +234,114 @@ Path_Search_Result search_app_in_path(const char *app_name, String_Array path_di
     return result;
 }
 
+typedef struct {
+    String cmdline;
+    String_View program_name;
+    String_View *args;
+    size_t arg_count;
+    String_View stdout_path;
+    bool has_stdout_redirect;
+} Command_Info;
+
+bool execute_external_command(Command_Info *cmd_info)
+{
+    STARTUPINFO si;
+    ZeroMemory(&si, sizeof si);
+    si.cb = sizeof si;
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof pi);
+
+    char *path_buf = malloc(DEFAULT_PATH_BUF_SIZE);
+    if (!path_buf) {
+        perror("malloc");
+        return false;
+    }
+    size_t path_buf_size = DEFAULT_PATH_BUF_SIZE;
+
+    Path_Search_Result path_result = {0};
+
+    for (;;) {
+        path_result = search_app_in_path_win32(cmd_info->program_name.data, path_buf, path_buf_size);
+
+        if (path_result.pss == PATH_SEARCH_PATH_BUF_TOO_SMALL) {
+            char *new_buf = realloc(path_buf, path_result.required_path_size);
+            if (!new_buf) {
+                perror("realloc");
+                return false;
+            }
+
+            path_buf = new_buf;
+            path_buf_size = path_result.required_path_size;
+            continue;
+        }
+
+        break;
+    }
+
+    switch (path_result.pss) {
+        case PATH_SEARCH_OK:
+            if (!CreateProcessA(
+                        path_result.app_path,
+                        cmd_info->cmdline.data,
+                        NULL,
+                        NULL,
+                        FALSE,
+                        0,
+                        NULL,
+                        NULL,
+                        &si,
+                        &pi)) {
+                print_last_error("CreateProcess");
+                return false;
+            }
+
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+            break;
+        case PATH_SEARCH_ERROR:
+            fprintf(stderr, "search_app_in_path_win32: Could not resolve path\n");
+            return false;
+        case PATH_SEARCH_FILE_NOT_FOUND:
+            fprintf(stderr, "Error: '%s': could not find file\n", cmd_info->program_name.data);
+            break;
+        case PATH_SEARCH_PATH_BUF_TOO_SMALL:
+        default:
+            assert(false && "unreachable");
+    }
+
+    free(path_buf);
+
+    return true;
+}
+
 void sa_free(String_Array *sa)
 {
     if (!sa->items) {
         return;
     }
-    for (size_t i = 0; i < sa->size; i++) {
+    for (size_t i = 0; i < sa->len; i++) {
         free(sa->items[i]);
     }
     free(sa->items);
     sa->items = NULL;
-    sa->size = 0;
-    sa->capacity = 0;
+    sa->len = 0;
+    sa->cap = 0;
 }
 
 bool sa_push(String_Array *sa, char *elem)
 {
-    if (sa->size >= sa->capacity) {
-        sa->capacity = sa->capacity ? 2*sa->capacity : 8;
-        char **tmp = realloc(sa->items, sa->capacity*sizeof *tmp);
+    if (sa->len >= sa->cap) {
+        sa->cap = sa->cap ? 2*sa->cap : 8;
+        char **tmp = realloc(sa->items, sa->cap*sizeof *tmp);
         if (!tmp) {
             fprintf(stderr, "push: out of memory\n");
             return false;
         }
         sa->items = tmp;
     }
-    sa->items[sa->size++] = elem;
+    sa->items[sa->len++] = elem;
     return true;
 }
 
@@ -181,6 +379,48 @@ bool split(String_Array *output, const char *string, char delim)
     return true;
 }
 
+String_View CMD_ARGS[MAX_CMD_ARGS];
+
+typedef enum {
+    BUILTIN_HANDLED,
+    BUILTIN_NOT_HANDLED,
+    BUILTIN_EXIT
+} Handle_Builtin_Result;
+
+Handle_Builtin_Result handle_builtin(const char *cmd)
+{
+    if (!strcmp(cmd, "cd")) {
+        return BUILTIN_HANDLED;
+    } else if (!strcmp(cmd, "pwd")) {
+        return BUILTIN_HANDLED;
+    } else if (!strcmp(cmd, "exit")) {
+        return BUILTIN_EXIT;
+    }
+
+    return BUILTIN_NOT_HANDLED;
+}
+
+bool parse_command(Command_Info *cmd_info)
+{
+    String_View cmdline_view = string_as_string_view(cmd_info->cmdline);
+
+    String_View left_side = string_view_peek_till(cmdline_view, '>');
+
+    cmd_info->program_name = string_view_take_word(&cmdline_view);
+
+    if (left_side.len != cmdline_view.len) {
+        // handle redirection
+    }
+
+    /*
+    for (size_t i = 0; i < MAX_CMD_ARGS; i++) {
+        string_view_take_word(&cmd_info->args[i], &cmdline_view);
+    }
+    */
+
+    return true;
+}
+
 int main(void)
 {
     int exit_status = 1;
@@ -188,8 +428,8 @@ int main(void)
     // resources
     String_Array sa = {0};
     String_Array path_dirs = {0};
-    Path_Search_Result path_result = {0};
-    char *path_heap_buf = NULL;
+    String_Array redirect_parts = {0};
+    char *dir_buf = NULL;
 
     char *path;
     if (!(path = getenv("PATH"))) {
@@ -202,85 +442,84 @@ int main(void)
         goto cleanup;
     }
 
-    STARTUPINFO si;
-    ZeroMemory(&si, sizeof si);
-    si.cb = sizeof si;
-
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&pi, sizeof pi);
-
+    
     char buf[512];
+    bool quit = false;
+
+    Command_Info cmd_info = {0};
+    cmd_info.args = CMD_ARGS; // setting pointer to fixed size array for arguments
 
     printf("> ");
-    while (fgets(buf, sizeof buf, stdin)) {
-        sa.size = 0;
-
+    while (!quit && fgets(buf, sizeof buf, stdin)) {
         size_t buf_len = strlen(buf);
+        // TODO: can buf_len-1 underflow
         if (buf[buf_len-1] == '\n') {
             buf[buf_len-1] = '\0';
             buf_len--;
         }
 
-        if (!split(&sa, buf, ' ')) {
-            fprintf(stderr, "Error: could not split input\n");
+        cmd_info.cmdline = string_from_cstr(buf);
+        if (!parse_command(&cmd_info)) {
+            fprintf(stderr, "Error: could not parse command\n");
             goto cleanup;
         }
 
-        //path_result = search_app_in_path(sa.items[0], path_dirs);
-
-        char path_stack_buf[512];
-        char *path_buf = path_stack_buf;
-        size_t path_buf_size = sizeof path_stack_buf;
-
-        for (;;) {
-            path_result = search_app_in_path_win32(sa.items[0], path_buf, path_buf_size);
-
-            if (path_result.pss != PATH_SEARCH_PATH_BUF_TOO_SMALL) {
-                break;
-            }
-
-            char *new_buf = realloc(path_heap_buf, path_result.required_path_size);
-            if (!new_buf) {
-                perror("realloc");
-                goto cleanup;
-            }
-
-            path_heap_buf = new_buf;
-            path_buf = path_heap_buf;
-            path_buf_size = path_result.required_path_size;
+        if (handle_builtin(cmd_info.program_name.data) == BUILTIN_EXIT) {
+            quit = true;
+            fprintf(stderr, "Exiting...\n");
+            continue;
         }
 
-        switch (path_result.pss) {
-            case PATH_SEARCH_OK:
-                if (!CreateProcessA(
-                            path_result.app_path,
-                            buf,
-                            NULL,
-                            NULL,
-                            FALSE,
-                            0,
-                            NULL,
-                            NULL,
-                            &si,
-                            &pi)) {
-                    print_last_error("CreateProcess");
+        if (!execute_external_command(&cmd_info)) {
+            fprintf(stderr, "Error: could not execute command\n");
+            goto cleanup;
+        }
+
+        /*
+        if (!strcmp(sa.items[0], "cd")) {
+            if (sa.len > 1) {
+                if (!SetCurrentDirectory(sa.items[1])) {
+                    DWORD error = GetLastError();
+                    if (error != ERROR_PATH_NOT_FOUND && error != ERROR_FILE_NOT_FOUND) {
+                        print_win32_error("SetCurrentDirectory", error);
+                        goto cleanup;
+                    }
+
+                    fprintf(stderr, "Error: '%s': file not found\n", sa.items[1]);
+                }
+            }
+
+            printf("> ");
+            continue;
+        } else if (!strcmp(sa.items[0], "pwd")) {
+            DWORD dir_buf_size = 0;
+
+            for (;;) {
+                DWORD result = GetCurrentDirectory(dir_buf_size, dir_buf);
+                if (!result) {
+                    print_last_error("GetCurrentDirectory");
                     goto cleanup;
+                } else if (result > dir_buf_size) {
+                    char *new_buf = realloc(dir_buf, result);
+                    if (!new_buf) {
+                        perror("realloc");
+                        goto cleanup;
+                    }
+                    dir_buf = new_buf;
+                    dir_buf_size = result;
+                    continue;
                 }
 
-                WaitForSingleObject(pi.hProcess, INFINITE);
-                CloseHandle(pi.hProcess);
-                CloseHandle(pi.hThread);
                 break;
-            case PATH_SEARCH_ERROR:
-                fprintf(stderr, "search_app_in_path_win32: Could not resolve path\n");
-                goto cleanup;
-            case PATH_SEARCH_FILE_NOT_FOUND:
-                fprintf(stderr, "Error: '%s': could not find file\n", sa.items[0]);
-                break;
-            case PATH_SEARCH_PATH_BUF_TOO_SMALL:
-            default:
-                assert(false && "unreachable");
+            }
+
+            printf("%s\n", dir_buf);
+            printf("> ");
+            continue;
         }
+        */
+
+        //path_result = search_app_in_path(sa.items[0], path_dirs);
 
         printf("> ");
     }
@@ -293,7 +532,8 @@ int main(void)
     exit_status = 0;
 
 cleanup:
-    free(path_heap_buf);
+    free(dir_buf);
+    sa_free(&redirect_parts);
     sa_free(&path_dirs);
     sa_free(&sa);
 
