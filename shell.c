@@ -5,26 +5,44 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "shell.h"
+
 #define DEFAULT_PATH_BUF_SIZE 128
 #define DEFAULT_STRING_CAPACITY 32
 #define MAX_CMD_ARGS 64
 
-typedef struct {
-    char **items;
-    size_t len;
-    size_t cap;
-} String_Array;
+void string_view_advance(String_View *str_view, size_t step)
+{
+    assert(step <= str_view->len);
+    str_view->data += step;
+    str_view->len -= step;
+}
 
-typedef struct {
-    const char *data;
-    size_t len;
-} String_View;
+String_View string_view_trim_left(String_View str_view)
+{
+    String_View result = {0};
+    size_t i = 0;
+    for (; i < str_view.len; i++) {
+        // TODO: handle tabs
+        if (str_view.data[i] != ' ') {
+            break;
+        }
+    }
+    result.data = str_view.data + i;
+    result.len = str_view.len - i;
+    return result;
+}
 
-typedef struct {
-    char *data;
-    size_t len;
-    size_t cap;
-} String;
+String_View string_view_slice(String_View str_view, size_t start, size_t end)
+{
+    assert(start <= end);
+    assert(end <= str_view.len);
+
+    String_View result = {0};
+    result.data = str_view.data + start;
+    result.len = end - start;
+    return result;
+}
 
 String_View string_as_string_view(String str)
 {
@@ -86,6 +104,11 @@ void string_append_many(String *str, const char *append, size_t len)
     str->data[str->len] = '\0';
 }
 
+void string_view_to_string(String *str, String_View str_view)
+{
+    string_append_many(str, str_view.data, str_view.len);
+}
+
 void string_append_cstr(String *str, const char *cstr)
 {
     string_append_many(str, cstr, strlen(cstr));
@@ -103,6 +126,21 @@ String_View string_view_peek_till(String_View full, char till)
     size_t i = 0;
     for (; i < full.len; i++) {
         if (full.data[i] == till) {
+            break;
+        }
+    }
+    result.len = i;
+    return result;
+}
+
+String_View string_view_peek_word(String_View full)
+{
+    String_View result = {0};
+
+    result.data = full.data;
+    size_t i = 0;
+    for (; i < full.len; i++) {
+        if (full.data[i] == ' ') {
             break;
         }
     }
@@ -151,17 +189,6 @@ void print_last_error(const char *operation)
 {
     print_win32_error(operation, GetLastError());
 }
-
-typedef struct {
-    enum {
-        PATH_SEARCH_OK,
-        PATH_SEARCH_ERROR,
-        PATH_SEARCH_FILE_NOT_FOUND,
-        PATH_SEARCH_PATH_BUF_TOO_SMALL,
-    } pss;
-    size_t required_path_size;
-    const char *app_path; // borrowed pointer
-} Path_Search_Result;
 
 Path_Search_Result search_app_in_path_win32(const char *app_name, char *path_buf, size_t path_buf_size)
 {
@@ -234,23 +261,44 @@ Path_Search_Result search_app_in_path(const char *app_name, String_Array path_di
     return result;
 }
 
-typedef struct {
-    String cmdline;
-    String_View program_name;
-    String_View *args;
-    size_t arg_count;
-    String_View stdout_path;
-    bool has_stdout_redirect;
-} Command_Info;
-
 bool execute_external_command(Command_Info *cmd_info)
 {
-    STARTUPINFO si;
-    ZeroMemory(&si, sizeof si);
-    si.cb = sizeof si;
+    HANDLE redirect_file_handle = NULL;
 
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&pi, sizeof pi);
+    if (cmd_info->stdout_path.len) {
+        assert(cmd_info->stdout_path.data);
+
+        String tmp = {0};
+        string_view_to_string(&tmp, cmd_info->stdout_path);
+
+        SECURITY_ATTRIBUTES security_attributes = {0};
+        security_attributes.nLength = sizeof security_attributes;
+        security_attributes.lpSecurityDescriptor = NULL;
+        security_attributes.bInheritHandle = TRUE;
+
+        redirect_file_handle = CreateFileA(
+                tmp.data,
+                GENERIC_WRITE,
+                0,
+                &security_attributes,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                NULL
+                );
+        if (redirect_file_handle == INVALID_HANDLE_VALUE) {
+            print_last_error("CreateFileA");
+            return false;
+        }
+    }
+
+    STARTUPINFOA si = {0};
+    si.cb = sizeof si;
+    si.dwFlags |= STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = redirect_file_handle;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+    PROCESS_INFORMATION pi = {0};
 
     char *path_buf = malloc(DEFAULT_PATH_BUF_SIZE);
     if (!path_buf) {
@@ -381,14 +429,9 @@ bool split(String_Array *output, const char *string, char delim)
 
 String_View CMD_ARGS[MAX_CMD_ARGS];
 
-typedef enum {
-    BUILTIN_HANDLED,
-    BUILTIN_NOT_HANDLED,
-    BUILTIN_EXIT
-} Handle_Builtin_Result;
-
 Handle_Builtin_Result handle_builtin(const char *cmd)
 {
+    // TODO: move builtin code from main() into here
     if (!strcmp(cmd, "cd")) {
         return BUILTIN_HANDLED;
     } else if (!strcmp(cmd, "pwd")) {
@@ -404,19 +447,34 @@ bool parse_command(Command_Info *cmd_info)
 {
     String_View cmdline_view = string_as_string_view(cmd_info->cmdline);
 
-    String_View left_side = string_view_peek_till(cmdline_view, '>');
+    // cmdline_view = ./foo input.txt > output.txt > smth.txt
+    // cmd = ./foo input.txt
+    // stdout_path = output.txt
+    while (cmdline_view.len > 0) {
+        switch (cmdline_view.data[0]) {
+            case '>':
+                {
+                    // skip '>'
+                    if (cmd_info->has_stdout_redirect) {
+                        fprintf(stderr, "Warning: stdout already redirected; overwriting\n");
+                    }
 
-    cmd_info->program_name = string_view_take_word(&cmdline_view);
+                    string_view_advance(&cmdline_view, 1);
 
-    if (left_side.len != cmdline_view.len) {
-        // handle redirection
+                    cmdline_view = string_view_trim_left(cmdline_view);
+                    cmd_info->stdout_path = string_view_take_word(&cmdline_view);
+                    cmdline_view = string_view_trim_left(cmdline_view);
+
+                    cmd_info->has_stdout_redirect = true;
+                } break;
+            default:
+                string_append(&cmd_info->cmdline_without_syntax, cmdline_view.data[0]);
+                string_view_advance(&cmdline_view, 1);
+        }
     }
 
-    /*
-    for (size_t i = 0; i < MAX_CMD_ARGS; i++) {
-        string_view_take_word(&cmd_info->args[i], &cmdline_view);
-    }
-    */
+    String_View cmdline_without_syntax_view = string_as_string_view(cmd_info->cmdline_without_syntax);
+    cmd_info->program_name = string_view_take_word(&cmdline_without_syntax_view);
 
     return true;
 }
@@ -442,15 +500,14 @@ int main(void)
         goto cleanup;
     }
 
-    
     char buf[512];
     bool quit = false;
 
-    Command_Info cmd_info = {0};
-    cmd_info.args = CMD_ARGS; // setting pointer to fixed size array for arguments
-
     printf("> ");
     while (!quit && fgets(buf, sizeof buf, stdin)) {
+        Command_Info cmd_info = {0};
+        cmd_info.args = CMD_ARGS; // setting pointer to fixed size array for arguments
+
         size_t buf_len = strlen(buf);
         // TODO: can buf_len-1 underflow
         if (buf[buf_len-1] == '\n') {
