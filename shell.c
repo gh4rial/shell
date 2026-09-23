@@ -263,7 +263,13 @@ Path_Search_Result search_app_in_path(const char *app_name, String_Array path_di
 
 bool execute_external_command(Command_Info *cmd_info)
 {
-    HANDLE redirect_file_handle = NULL;
+    HANDLE stdout_file_handle = NULL;
+    HANDLE stdin_file_handle = NULL;
+
+    STARTUPINFOA si = {0};
+    si.cb = sizeof si;
+
+    PROCESS_INFORMATION pi = {0};
 
     if (cmd_info->stdout_path.len) {
         assert(cmd_info->stdout_path.data);
@@ -276,7 +282,7 @@ bool execute_external_command(Command_Info *cmd_info)
         security_attributes.lpSecurityDescriptor = NULL;
         security_attributes.bInheritHandle = TRUE;
 
-        redirect_file_handle = CreateFileA(
+        stdout_file_handle = CreateFileA(
                 tmp.data,
                 GENERIC_WRITE,
                 0,
@@ -285,20 +291,47 @@ bool execute_external_command(Command_Info *cmd_info)
                 FILE_ATTRIBUTE_NORMAL,
                 NULL
                 );
-        if (redirect_file_handle == INVALID_HANDLE_VALUE) {
+        if (stdout_file_handle == INVALID_HANDLE_VALUE) {
             print_last_error("CreateFileA");
             return false;
         }
+
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = stdout_file_handle;
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     }
 
-    STARTUPINFOA si = {0};
-    si.cb = sizeof si;
-    si.dwFlags |= STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    si.hStdOutput = redirect_file_handle;
-    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    if (cmd_info->stdin_path.len) {
+        assert(cmd_info->stdin_path.data);
 
-    PROCESS_INFORMATION pi = {0};
+        String tmp = {0};
+        string_view_to_string(&tmp, cmd_info->stdin_path);
+
+        SECURITY_ATTRIBUTES security_attributes = {0};
+        security_attributes.nLength = sizeof security_attributes;
+        security_attributes.lpSecurityDescriptor = NULL;
+        security_attributes.bInheritHandle = TRUE;
+
+        stdin_file_handle = CreateFileA(
+                tmp.data,
+                GENERIC_READ,
+                0,
+                &security_attributes,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                NULL
+                );
+        if (stdin_file_handle == INVALID_HANDLE_VALUE) {
+            print_last_error("CreateFileA");
+            return false;
+        }
+
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdInput = stdin_file_handle;
+        si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    }
 
     char *path_buf = malloc(DEFAULT_PATH_BUF_SIZE);
     if (!path_buf) {
@@ -466,6 +499,20 @@ bool parse_command(Command_Info *cmd_info)
                     cmdline_view = string_view_trim_left(cmdline_view);
 
                     cmd_info->has_stdout_redirect = true;
+                } break;
+            case '<':
+                {
+                    if (cmd_info->has_stdin_redirect) {
+                        fprintf(stderr, "Warning: stdin already redirected; overwriting\n");
+                    }
+
+                    string_view_advance(&cmdline_view, 1);
+
+                    cmdline_view = string_view_trim_left(cmdline_view);
+                    cmd_info->stdin_path = string_view_take_word(&cmdline_view);
+                    cmdline_view = string_view_trim_left(cmdline_view);
+
+                    cmd_info->has_stdin_redirect = true;
                 } break;
             default:
                 string_append(&cmd_info->cmdline_without_syntax, cmdline_view.data[0]);

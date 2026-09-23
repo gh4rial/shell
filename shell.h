@@ -41,7 +41,9 @@ typedef struct {
     String_View program_name;
     String_View *args;
     size_t arg_count;
+    String_View stdin_path;
     String_View stdout_path;
+    bool has_stdin_redirect;
     bool has_stdout_redirect;
 } Command_Info;
 
