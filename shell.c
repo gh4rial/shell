@@ -9,7 +9,30 @@
 
 #define DEFAULT_PATH_BUF_SIZE 128
 #define DEFAULT_STRING_CAPACITY 32
+#define DEFAULT_STRING_ARRAY_CAPACITY 8
 #define MAX_CMD_ARGS 64
+
+#define string_view_from_strlit(strlit) (String_View){ .data = (strlit), .len = sizeof((strlit)) - 1 }
+
+String string_copy_cstr(const char *cstr)
+{
+    String result = {0};
+    string_append_many(&result, cstr, strlen(cstr));
+    return result;
+}
+
+String_View string_view_from_parts(const char *data, size_t len)
+{
+    String_View result = {0};
+    result.data = data;
+    result.len = len;
+    return result;
+}
+
+String_View string_view_from_cstr(const char *cstr)
+{
+    return string_view_from_parts(cstr, strlen(cstr));
+}
 
 void string_view_advance(String_View *str_view, size_t step)
 {
@@ -18,13 +41,27 @@ void string_view_advance(String_View *str_view, size_t step)
     str_view->len -= step;
 }
 
+bool string_view_eq(String_View str_view, String_View other)
+{
+    if (str_view.len != other.len) {
+        return false;
+    }
+
+    for (size_t i = 0; i < str_view.len; i++) {
+        if (str_view.data[i] != other.data[i]) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 String_View string_view_trim_left(String_View str_view)
 {
     String_View result = {0};
     size_t i = 0;
     for (; i < str_view.len; i++) {
-        // TODO: handle tabs
-        if (str_view.data[i] != ' ') {
+        if (str_view.data[i] != ' ' && str_view.data[i] != '\t') {
             break;
         }
     }
@@ -50,20 +87,6 @@ String_View string_as_string_view(String str)
     result.data = str.data;
     result.len = str.len;
     return result;
-}
-
-String string_from_parts(char *data, size_t len)
-{
-    String str = {0};
-    str.data = data;
-    str.len = len;
-    str.cap = len;
-    return str;
-}
-
-String string_from_cstr(char *data)
-{
-    return string_from_parts(data, strlen(data));
 }
 
 void string_reserve(String *str, size_t additional)
@@ -140,7 +163,7 @@ String_View string_view_peek_word(String_View full)
     result.data = full.data;
     size_t i = 0;
     for (; i < full.len; i++) {
-        if (full.data[i] == ' ') {
+        if (full.data[i] == ' ' || full.data[i] == '\t') {
             break;
         }
     }
@@ -151,11 +174,12 @@ String_View string_view_peek_word(String_View full)
 String_View string_view_take_word(String_View *full)
 {
     String_View result = {0};
-
+    *full = string_view_trim_left(*full);
     result.data = full->data;
+
     size_t i = 0;
     for (; i < full->len; i++) {
-        if (full->data[i] == ' ') {
+        if (full->data[i] == ' ' || full->data[i] == '\t') {
             break;
         }
     }
@@ -246,6 +270,7 @@ Path_Search_Result search_app_in_path(const char *app_name, String_Array path_di
                 result.pss = PATH_SEARCH_ERROR;
                 return result;
             }
+            free(full_path);
             continue;
         }
 
@@ -254,17 +279,20 @@ Path_Search_Result search_app_in_path(const char *app_name, String_Array path_di
         return result;
     }
 
-    if (full_path) {
-        free(full_path);
-    }
+    free(full_path);
     result.pss = PATH_SEARCH_FILE_NOT_FOUND;
     return result;
 }
 
 bool execute_external_command(Command_Info *cmd_info)
 {
-    HANDLE stdout_file_handle = NULL;
+    bool exit_status = false;
+
+    // resources
+    char *path_buf = NULL;
     HANDLE stdin_file_handle = NULL;
+    HANDLE stdout_file_handle = NULL;
+    String tmp = {0};
 
     STARTUPINFOA si = {0};
     si.cb = sizeof si;
@@ -274,7 +302,6 @@ bool execute_external_command(Command_Info *cmd_info)
     if (cmd_info->stdout_path.len) {
         assert(cmd_info->stdout_path.data);
 
-        String tmp = {0};
         string_view_to_string(&tmp, cmd_info->stdout_path);
 
         SECURITY_ATTRIBUTES security_attributes = {0};
@@ -292,14 +319,10 @@ bool execute_external_command(Command_Info *cmd_info)
                 NULL
                 );
         if (stdout_file_handle == INVALID_HANDLE_VALUE) {
+            stdout_file_handle = NULL; // don't cleanup
             print_last_error("CreateFileA");
-            return false;
+            goto cleanup;
         }
-
-        si.dwFlags |= STARTF_USESTDHANDLES;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        si.hStdOutput = stdout_file_handle;
-        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     }
 
     if (cmd_info->stdin_path.len) {
@@ -323,20 +346,23 @@ bool execute_external_command(Command_Info *cmd_info)
                 NULL
                 );
         if (stdin_file_handle == INVALID_HANDLE_VALUE) {
+            stdin_file_handle = NULL; // don't cleanup
             print_last_error("CreateFileA");
-            return false;
+            goto cleanup;
         }
+    }
 
+    if (stdin_file_handle || stdout_file_handle) {
         si.dwFlags |= STARTF_USESTDHANDLES;
-        si.hStdInput = stdin_file_handle;
-        si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+        si.hStdInput = stdin_file_handle ? stdin_file_handle : GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = stdout_file_handle ? stdout_file_handle : GetStdHandle(STD_OUTPUT_HANDLE);
         si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     }
 
-    char *path_buf = malloc(DEFAULT_PATH_BUF_SIZE);
+    path_buf = malloc(DEFAULT_PATH_BUF_SIZE);
     if (!path_buf) {
         perror("malloc");
-        return false;
+        goto cleanup;
     }
     size_t path_buf_size = DEFAULT_PATH_BUF_SIZE;
 
@@ -349,7 +375,7 @@ bool execute_external_command(Command_Info *cmd_info)
             char *new_buf = realloc(path_buf, path_result.required_path_size);
             if (!new_buf) {
                 perror("realloc");
-                return false;
+                goto cleanup;
             }
 
             path_buf = new_buf;
@@ -364,17 +390,17 @@ bool execute_external_command(Command_Info *cmd_info)
         case PATH_SEARCH_OK:
             if (!CreateProcessA(
                         path_result.app_path,
-                        cmd_info->cmdline.data,
+                        cmd_info->cmdline_without_syntax.data,
                         NULL,
                         NULL,
-                        FALSE,
+                        TRUE,
                         0,
                         NULL,
                         NULL,
                         &si,
                         &pi)) {
                 print_last_error("CreateProcess");
-                return false;
+                goto cleanup;
             }
 
             WaitForSingleObject(pi.hProcess, INFINITE);
@@ -383,18 +409,28 @@ bool execute_external_command(Command_Info *cmd_info)
             break;
         case PATH_SEARCH_ERROR:
             fprintf(stderr, "search_app_in_path_win32: Could not resolve path\n");
-            return false;
+            goto cleanup;
         case PATH_SEARCH_FILE_NOT_FOUND:
-            fprintf(stderr, "Error: '%s': could not find file\n", cmd_info->program_name.data);
+            fprintf(stderr, "'%s': could not find file\n", cmd_info->program_name.data);
             break;
         case PATH_SEARCH_PATH_BUF_TOO_SMALL:
         default:
             assert(false && "unreachable");
     }
 
-    free(path_buf);
+    exit_status = true;
 
-    return true;
+cleanup:
+    free(tmp.data);
+    free(path_buf);
+    if (stdin_file_handle) {
+        CloseHandle(stdin_file_handle);
+    }
+    if (stdout_file_handle) {
+        CloseHandle(stdout_file_handle);
+    }
+
+    return exit_status;
 }
 
 void sa_free(String_Array *sa)
@@ -414,13 +450,14 @@ void sa_free(String_Array *sa)
 bool sa_push(String_Array *sa, char *elem)
 {
     if (sa->len >= sa->cap) {
-        sa->cap = sa->cap ? 2*sa->cap : 8;
-        char **tmp = realloc(sa->items, sa->cap*sizeof *tmp);
+        size_t new_cap = sa->cap ? 2*sa->cap : DEFAULT_STRING_ARRAY_CAPACITY;
+        char **tmp = realloc(sa->items, new_cap*sizeof *tmp);
         if (!tmp) {
             fprintf(stderr, "push: out of memory\n");
             return false;
         }
         sa->items = tmp;
+        sa->cap = new_cap;
     }
     sa->items[sa->len++] = elem;
     return true;
@@ -460,29 +497,135 @@ bool split(String_Array *output, const char *string, char delim)
     return true;
 }
 
-String_View CMD_ARGS[MAX_CMD_ARGS];
-
-Handle_Builtin_Result handle_builtin(const char *cmd)
+Handle_Builtin_Result handle_builtin(Command_Info *cmd_info)
 {
-    // TODO: move builtin code from main() into here
-    if (!strcmp(cmd, "cd")) {
-        return BUILTIN_HANDLED;
-    } else if (!strcmp(cmd, "pwd")) {
-        return BUILTIN_HANDLED;
-    } else if (!strcmp(cmd, "exit")) {
-        return BUILTIN_EXIT;
-    }
+    if (string_view_eq(cmd_info->program_name, string_view_from_strlit("cd"))) {
+        if (!cmd_info->arg_count) {
+            fprintf(stderr, "Error: need argument to change directory\n");
+            return HANDLE_BUILTIN_ERROR;
+        }
 
-    return BUILTIN_NOT_HANDLED;
+        String tmp = {0};
+        string_view_to_string(&tmp, cmd_info->args[0]);
+
+        if (!SetCurrentDirectory(tmp.data)) {
+            DWORD error = GetLastError();
+
+            if (error != ERROR_PATH_NOT_FOUND && error != ERROR_FILE_NOT_FOUND) {
+                print_win32_error("SetCurrentDirectory", error);
+                free(tmp.data);
+                return HANDLE_BUILTIN_ERROR;
+            } else {
+                fprintf(stderr, "'%.*s': file not found\n", (int)cmd_info->args[0].len, cmd_info->args[0].data);
+                free(tmp.data);
+                return HANDLE_BUILTIN_OK;
+            }
+        }
+
+        free(tmp.data);
+        return HANDLE_BUILTIN_OK;
+    } else if (string_view_eq(cmd_info->program_name, string_view_from_strlit("pwd"))) {
+        char *dir_buf = NULL;
+        DWORD dir_buf_size = 0;
+
+        for (;;) {
+            DWORD result = GetCurrentDirectory(dir_buf_size, dir_buf);
+            if (!result) {
+                print_last_error("GetCurrentDirectory");
+                free(dir_buf);
+                return HANDLE_BUILTIN_ERROR;
+            } else if (result > dir_buf_size) {
+                char *new_buf = realloc(dir_buf, result);
+                if (!new_buf) {
+                    perror("realloc");
+                    free(dir_buf);
+                    return HANDLE_BUILTIN_ERROR;
+                }
+                dir_buf = new_buf;
+                dir_buf_size = result;
+                continue;
+            }
+
+            break;
+        }
+
+        printf("%s\n", dir_buf);
+        free(dir_buf);
+        return HANDLE_BUILTIN_OK;
+    } else if (string_view_eq(cmd_info->program_name, string_view_from_strlit("exit"))) {
+        fprintf(stderr, "Exiting...\n");
+        return HANDLE_BUILTIN_RECEIVED_EXIT;
+    } else if (string_view_eq(cmd_info->program_name, string_view_from_strlit("ls"))) {
+         char *dir_buf = NULL;
+        DWORD dir_buf_size = 0;
+
+        for (;;) {
+            DWORD result = GetCurrentDirectory(dir_buf_size, dir_buf);
+            if (!result) {
+                print_last_error("GetCurrentDirectory");
+                free(dir_buf);
+                return HANDLE_BUILTIN_ERROR;
+            } else if (result > dir_buf_size) {
+                char *new_buf = realloc(dir_buf, result);
+                if (!new_buf) {
+                    perror("realloc");
+                    free(dir_buf);
+                    return HANDLE_BUILTIN_ERROR;
+                }
+                dir_buf = new_buf;
+                dir_buf_size = result;
+                continue;
+            }
+
+            break;
+        }
+
+        String dir_string = string_copy_cstr(dir_buf);
+        string_append(&dir_string, '\\');
+        string_append(&dir_string, '*');
+
+
+        WIN32_FIND_DATAA find_file_data;
+
+        HANDLE file_search_handle = FindFirstFileA(dir_string.data, &find_file_data);
+        if (file_search_handle == INVALID_HANDLE_VALUE) {
+            print_last_error("FindFirstFileA");
+            free(dir_string.data);
+            free(dir_buf);
+            return HANDLE_BUILTIN_ERROR;
+        }
+
+        int file_count = 0;
+
+        do {
+            printf("%2d: %s\n", ++file_count, find_file_data.cFileName);
+        } while (FindNextFileA(file_search_handle, &find_file_data));
+
+        DWORD error = GetLastError();
+        if (error != ERROR_NO_MORE_FILES) {
+            print_win32_error("FindNextFileA", error);
+
+            FindClose(file_search_handle);
+            free(dir_string.data);
+            free(dir_buf);
+
+            return HANDLE_BUILTIN_ERROR;
+        }
+
+        FindClose(file_search_handle);
+        free(dir_string.data);
+        free(dir_buf);
+
+        return HANDLE_BUILTIN_OK;
+    } else {
+        return HANDLE_BUILTIN_COMMAND;
+    }
 }
 
 bool parse_command(Command_Info *cmd_info)
 {
-    String_View cmdline_view = string_as_string_view(cmd_info->cmdline);
+    String_View cmdline_view = cmd_info->cmdline;
 
-    // cmdline_view = ./foo input.txt > output.txt > smth.txt
-    // cmd = ./foo input.txt
-    // stdout_path = output.txt
     while (cmdline_view.len > 0) {
         switch (cmdline_view.data[0]) {
             case '>':
@@ -514,6 +657,10 @@ bool parse_command(Command_Info *cmd_info)
 
                     cmd_info->has_stdin_redirect = true;
                 } break;
+            case '|':
+                {
+                    // TODO: implement pipes
+                } break;
             default:
                 string_append(&cmd_info->cmdline_without_syntax, cmdline_view.data[0]);
                 string_view_advance(&cmdline_view, 1);
@@ -522,6 +669,16 @@ bool parse_command(Command_Info *cmd_info)
 
     String_View cmdline_without_syntax_view = string_as_string_view(cmd_info->cmdline_without_syntax);
     cmd_info->program_name = string_view_take_word(&cmdline_without_syntax_view);
+
+    while (cmdline_without_syntax_view.len > 0) {
+        if (cmd_info->arg_count >= MAX_CMD_ARGS) {
+            fprintf(stderr, "Error: too many arguments\n");
+            return false;
+        }
+
+        String_View tmp = string_view_take_word(&cmdline_without_syntax_view);
+        cmd_info->args[cmd_info->arg_count++] = string_view_trim_left(tmp);
+    }
 
     return true;
 }
@@ -534,7 +691,6 @@ int main(void)
     String_Array sa = {0};
     String_Array path_dirs = {0};
     String_Array redirect_parts = {0};
-    char *dir_buf = NULL;
 
     char *path;
     if (!(path = getenv("PATH"))) {
@@ -553,24 +709,30 @@ int main(void)
     printf("> ");
     while (!quit && fgets(buf, sizeof buf, stdin)) {
         Command_Info cmd_info = {0};
-        cmd_info.args = CMD_ARGS; // setting pointer to fixed size array for arguments
+        String_View cmd_args_array[MAX_CMD_ARGS];
+        cmd_info.args = cmd_args_array;
 
         size_t buf_len = strlen(buf);
-        // TODO: can buf_len-1 underflow
-        if (buf[buf_len-1] == '\n') {
+        if (buf_len > 0 && buf[buf_len-1] == '\n') {
             buf[buf_len-1] = '\0';
             buf_len--;
         }
 
-        cmd_info.cmdline = string_from_cstr(buf);
+        cmd_info.cmdline = string_view_from_cstr(buf);
         if (!parse_command(&cmd_info)) {
             fprintf(stderr, "Error: could not parse command\n");
             goto cleanup;
         }
 
-        if (handle_builtin(cmd_info.program_name.data) == BUILTIN_EXIT) {
+        Handle_Builtin_Result hb_result = handle_builtin(&cmd_info);
+        if (hb_result == HANDLE_BUILTIN_RECEIVED_EXIT) {
             quit = true;
-            fprintf(stderr, "Exiting...\n");
+            continue;
+        } else if (hb_result == HANDLE_BUILTIN_ERROR) {
+            fprintf(stderr, "Error: could not handle builtin\n");
+            goto cleanup;
+        } else if (hb_result == HANDLE_BUILTIN_OK) {
+            printf("> ");
             continue;
         }
 
@@ -579,52 +741,9 @@ int main(void)
             goto cleanup;
         }
 
-        /*
-        if (!strcmp(sa.items[0], "cd")) {
-            if (sa.len > 1) {
-                if (!SetCurrentDirectory(sa.items[1])) {
-                    DWORD error = GetLastError();
-                    if (error != ERROR_PATH_NOT_FOUND && error != ERROR_FILE_NOT_FOUND) {
-                        print_win32_error("SetCurrentDirectory", error);
-                        goto cleanup;
-                    }
-
-                    fprintf(stderr, "Error: '%s': file not found\n", sa.items[1]);
-                }
-            }
-
-            printf("> ");
-            continue;
-        } else if (!strcmp(sa.items[0], "pwd")) {
-            DWORD dir_buf_size = 0;
-
-            for (;;) {
-                DWORD result = GetCurrentDirectory(dir_buf_size, dir_buf);
-                if (!result) {
-                    print_last_error("GetCurrentDirectory");
-                    goto cleanup;
-                } else if (result > dir_buf_size) {
-                    char *new_buf = realloc(dir_buf, result);
-                    if (!new_buf) {
-                        perror("realloc");
-                        goto cleanup;
-                    }
-                    dir_buf = new_buf;
-                    dir_buf_size = result;
-                    continue;
-                }
-
-                break;
-            }
-
-            printf("%s\n", dir_buf);
-            printf("> ");
-            continue;
-        }
-        */
-
         //path_result = search_app_in_path(sa.items[0], path_dirs);
 
+        free(cmd_info.cmdline_without_syntax.data);
         printf("> ");
     }
 
@@ -636,7 +755,6 @@ int main(void)
     exit_status = 0;
 
 cleanup:
-    free(dir_buf);
     sa_free(&redirect_parts);
     sa_free(&path_dirs);
     sa_free(&sa);

@@ -30,13 +30,14 @@ typedef struct {
 } Path_Search_Result;
 
 typedef enum {
-    BUILTIN_HANDLED,
-    BUILTIN_NOT_HANDLED,
-    BUILTIN_EXIT
+    HANDLE_BUILTIN_OK,
+    HANDLE_BUILTIN_ERROR,
+    HANDLE_BUILTIN_COMMAND,
+    HANDLE_BUILTIN_RECEIVED_EXIT
 } Handle_Builtin_Result;
 
 typedef struct {
-    String cmdline;
+    String_View cmdline;
     String cmdline_without_syntax;
     String_View program_name;
     String_View *args;
@@ -47,16 +48,17 @@ typedef struct {
     bool has_stdout_redirect;
 } Command_Info;
 
+String_View string_view_from_parts(const char *data, size_t len);
+String_View string_view_from_cstr(const char *cstr);
 void string_view_to_string(String *str, String_View str_view);
 void string_view_advance(String_View *str_view, size_t step);
+bool string_view_eq(String_View str_view, String_View other);
 String_View string_view_slice(String_View str_view, size_t start, size_t end);
 String_View string_view_trim_left(String_View string_view);
 String_View string_view_peek_till(String_View full, char till);
 String_View string_view_take_word(String_View *full);
 String_View string_view_peek_word(String_View full);
 
-String string_from_parts(char *data, size_t len);
-String string_from_cstr(char *data);
 String_View string_as_string_view(String str);
 void string_reserve(String *str, size_t additional);
 void string_append(String *str, char ch);
@@ -77,6 +79,6 @@ void sa_free(String_Array *sa);
 bool sa_push(String_Array *sa, char *elem);
 bool split(String_Array *output, const char *string, char delim);
 
-Handle_Builtin_Result handle_builtin(const char *cmd);
+Handle_Builtin_Result handle_builtin(Command_Info *cmd_info);
 
 #endif // SHELL_H
