@@ -37,11 +37,17 @@ typedef enum {
 } Handle_Builtin_Result;
 
 typedef struct {
+    String_View *items;
+    size_t len;
+    size_t cap;
+} String_View_Array;
+
+typedef struct {
     String_View cmdline;
     String cmdline_without_syntax;
     String_View program_name;
-    String_View *args;
-    size_t arg_count;
+    String_View_Array args;
+    String_View_Array flags;
     String_View stdin_path;
     String_View stdout_path;
     bool has_stdin_redirect;
@@ -58,6 +64,8 @@ String_View string_view_trim_left(String_View string_view);
 String_View string_view_peek_till(String_View full, char till);
 String_View string_view_take_word(String_View *full);
 String_View string_view_peek_word(String_View full);
+
+bool string_view_array_append(String_View_Array *sv_arr, String_View str_view);
 
 String_View string_as_string_view(String str);
 void string_reserve(String *str, size_t additional);

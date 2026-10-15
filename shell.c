@@ -10,7 +10,7 @@
 #define DEFAULT_PATH_BUF_SIZE 128
 #define DEFAULT_STRING_CAPACITY 32
 #define DEFAULT_STRING_ARRAY_CAPACITY 8
-#define MAX_CMD_ARGS 64
+#define DEFAULT_STRING_VIEW_ARRAY_CAPACITY 8
 
 #define string_view_from_strlit(strlit) (String_View){ .data = (strlit), .len = sizeof((strlit)) - 1 }
 
@@ -500,13 +500,13 @@ bool split(String_Array *output, const char *string, char delim)
 Handle_Builtin_Result handle_builtin(Command_Info *cmd_info)
 {
     if (string_view_eq(cmd_info->program_name, string_view_from_strlit("cd"))) {
-        if (!cmd_info->arg_count) {
+        if (!cmd_info->args.len) {
             fprintf(stderr, "Error: need argument to change directory\n");
             return HANDLE_BUILTIN_ERROR;
         }
 
         String tmp = {0};
-        string_view_to_string(&tmp, cmd_info->args[0]);
+        string_view_to_string(&tmp, cmd_info->args.items[0]);
 
         if (!SetCurrentDirectory(tmp.data)) {
             DWORD error = GetLastError();
@@ -516,7 +516,7 @@ Handle_Builtin_Result handle_builtin(Command_Info *cmd_info)
                 free(tmp.data);
                 return HANDLE_BUILTIN_ERROR;
             } else {
-                fprintf(stderr, "'%.*s': file not found\n", (int)cmd_info->args[0].len, cmd_info->args[0].data);
+                fprintf(stderr, "'%.*s': file not found\n", (int)cmd_info->args.items[0].len, cmd_info->args.items[0].data);
                 free(tmp.data);
                 return HANDLE_BUILTIN_OK;
             }
@@ -556,34 +556,20 @@ Handle_Builtin_Result handle_builtin(Command_Info *cmd_info)
         fprintf(stderr, "Exiting...\n");
         return HANDLE_BUILTIN_RECEIVED_EXIT;
     } else if (string_view_eq(cmd_info->program_name, string_view_from_strlit("ls"))) {
-         char *dir_buf = NULL;
-        DWORD dir_buf_size = 0;
+        bool show_hidden = false;
+        String dir_string = string_copy_cstr(".");
 
-        for (;;) {
-            DWORD result = GetCurrentDirectory(dir_buf_size, dir_buf);
-            if (!result) {
-                print_last_error("GetCurrentDirectory");
-                free(dir_buf);
-                return HANDLE_BUILTIN_ERROR;
-            } else if (result > dir_buf_size) {
-                char *new_buf = realloc(dir_buf, result);
-                if (!new_buf) {
-                    perror("realloc");
-                    free(dir_buf);
-                    return HANDLE_BUILTIN_ERROR;
-                }
-                dir_buf = new_buf;
-                dir_buf_size = result;
-                continue;
-            }
-
-            break;
+        if (cmd_info->args.len > 0) {
+            string_append(&dir_string, '\\');
+            string_append_many(&dir_string, cmd_info->args.items[0].data, cmd_info->args.items[0].len);
         }
 
-        String dir_string = string_copy_cstr(dir_buf);
-        string_append(&dir_string, '\\');
-        string_append(&dir_string, '*');
+        string_append_cstr(&dir_string, "\\*");
 
+        if (cmd_info->flags.len
+                && string_view_eq(cmd_info->flags.items[0], string_view_from_strlit("-hidden"))) {
+            show_hidden = true;
+        }
 
         WIN32_FIND_DATAA find_file_data;
 
@@ -591,14 +577,25 @@ Handle_Builtin_Result handle_builtin(Command_Info *cmd_info)
         if (file_search_handle == INVALID_HANDLE_VALUE) {
             print_last_error("FindFirstFileA");
             free(dir_string.data);
-            free(dir_buf);
             return HANDLE_BUILTIN_ERROR;
         }
 
-        int file_count = 0;
-
         do {
-            printf("%2d: %s\n", ++file_count, find_file_data.cFileName);
+            // TODO: add a flag to toggle hidden items
+            if (!show_hidden) {
+                if (!strcmp(find_file_data.cFileName, ".") || !strcmp(find_file_data.cFileName, "..")) {
+                    continue;
+                } else if (find_file_data.cFileName[0] == '.') {
+                    continue;
+                }
+            }
+
+            if (find_file_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                printf("\x1b[34m%s\x1b[0m\n", find_file_data.cFileName);
+            } else {
+                printf("%s\n", find_file_data.cFileName);
+            }
+
         } while (FindNextFileA(file_search_handle, &find_file_data));
 
         DWORD error = GetLastError();
@@ -607,14 +604,12 @@ Handle_Builtin_Result handle_builtin(Command_Info *cmd_info)
 
             FindClose(file_search_handle);
             free(dir_string.data);
-            free(dir_buf);
 
             return HANDLE_BUILTIN_ERROR;
         }
 
         FindClose(file_search_handle);
         free(dir_string.data);
-        free(dir_buf);
 
         return HANDLE_BUILTIN_OK;
     } else {
@@ -671,15 +666,30 @@ bool parse_command(Command_Info *cmd_info)
     cmd_info->program_name = string_view_take_word(&cmdline_without_syntax_view);
 
     while (cmdline_without_syntax_view.len > 0) {
-        if (cmd_info->arg_count >= MAX_CMD_ARGS) {
-            fprintf(stderr, "Error: too many arguments\n");
-            return false;
-        }
-
         String_View tmp = string_view_take_word(&cmdline_without_syntax_view);
-        cmd_info->args[cmd_info->arg_count++] = string_view_trim_left(tmp);
+        if (tmp.len && tmp.data[0] == '-') {
+            string_view_array_append(&cmd_info->flags, string_view_trim_left(tmp));
+        } else {
+            string_view_array_append(&cmd_info->args, string_view_trim_left(tmp));
+        }
     }
 
+    return true;
+}
+
+bool string_view_array_append(String_View_Array *sv_arr, String_View str_view)
+{
+    if (sv_arr->len >= sv_arr->cap) {
+        size_t new_cap = sv_arr->cap ? sv_arr->cap*2 : DEFAULT_STRING_VIEW_ARRAY_CAPACITY;
+        String_View *new_items = realloc(sv_arr->items, new_cap*sizeof *new_items);
+        if (!new_items) {
+            perror("realloc");
+            return false;
+        }
+        sv_arr->cap = new_cap;
+        sv_arr->items = new_items;
+    }
+    sv_arr->items[sv_arr->len++] = str_view;
     return true;
 }
 
@@ -709,8 +719,6 @@ int main(void)
     printf("> ");
     while (!quit && fgets(buf, sizeof buf, stdin)) {
         Command_Info cmd_info = {0};
-        String_View cmd_args_array[MAX_CMD_ARGS];
-        cmd_info.args = cmd_args_array;
 
         size_t buf_len = strlen(buf);
         if (buf_len > 0 && buf[buf_len-1] == '\n') {
