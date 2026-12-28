@@ -13,7 +13,7 @@ typedef struct {
 } String_View;
 
 typedef struct {
-    char *data;
+    char *items;
     size_t len;
     size_t cap;
 } String;
@@ -53,6 +53,12 @@ typedef struct {
     bool has_stdin_redirect;
     bool has_stdout_redirect;
 } Command_Info;
+
+typedef struct {
+    Command_Info *items;
+    size_t len;
+    size_t cap;
+} Pipe;
 
 String_View string_view_from_parts(const char *data, size_t len);
 String_View string_view_from_cstr(const char *cstr);

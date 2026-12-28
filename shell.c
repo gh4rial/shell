@@ -1,4 +1,6 @@
+#include <namedpipeapi.h>
 #include <windows.h>
+
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -8,6 +10,7 @@
 #include "shell.h"
 
 #define DEFAULT_PATH_BUF_SIZE 128
+#define DEFAULT_PIPE_CAPACITY 1
 #define DEFAULT_STRING_CAPACITY 32
 #define DEFAULT_STRING_ARRAY_CAPACITY 8
 #define DEFAULT_STRING_VIEW_ARRAY_CAPACITY 8
@@ -84,7 +87,7 @@ String_View string_view_slice(String_View str_view, size_t start, size_t end)
 String_View string_as_string_view(String str)
 {
     String_View result = {0};
-    result.data = str.data;
+    result.data = str.items;
     result.len = str.len;
     return result;
 }
@@ -102,29 +105,29 @@ void string_reserve(String *str, size_t additional)
         new_cap *= 2;
     }
 
-    char *new_data = realloc(str->data, new_cap);
+    char *new_data = realloc(str->items, new_cap);
     if (!new_data) {
         perror("realloc");
         assert(false);
     }
 
-    str->data = new_data;
+    str->items = new_data;
     str->cap = new_cap;
 }
 
 void string_append(String *str, char ch)
 {
     string_reserve(str, 1);
-    str->data[str->len++] = ch;
-    str->data[str->len] = '\0';
+    str->items[str->len++] = ch;
+    str->items[str->len] = '\0';
 }
 
 void string_append_many(String *str, const char *append, size_t len)
 {
     string_reserve(str, len);
-    memcpy(&str->data[str->len], append, len);
+    memcpy(&str->items[str->len], append, len);
     str->len += len;
-    str->data[str->len] = '\0';
+    str->items[str->len] = '\0';
 }
 
 void string_view_to_string(String *str, String_View str_view)
@@ -139,7 +142,7 @@ void string_append_cstr(String *str, const char *cstr)
 
 void string_append_string(String *str, String append)
 {
-    string_append_many(str, append.data, append.len);
+    string_append_many(str, append.items, append.len);
 }
 
 String_View string_view_peek_till(String_View full, char till)
@@ -310,7 +313,7 @@ bool execute_external_command(Command_Info *cmd_info)
         security_attributes.bInheritHandle = TRUE;
 
         stdout_file_handle = CreateFileA(
-                tmp.data,
+                tmp.items,
                 GENERIC_WRITE,
                 0,
                 &security_attributes,
@@ -337,7 +340,7 @@ bool execute_external_command(Command_Info *cmd_info)
         security_attributes.bInheritHandle = TRUE;
 
         stdin_file_handle = CreateFileA(
-                tmp.data,
+                tmp.items,
                 GENERIC_READ,
                 0,
                 &security_attributes,
@@ -369,7 +372,10 @@ bool execute_external_command(Command_Info *cmd_info)
     Path_Search_Result path_result = {0};
 
     for (;;) {
-        path_result = search_app_in_path_win32(cmd_info->program_name.data, path_buf, path_buf_size);
+        String tmp = {0};
+        string_view_to_string(&tmp, cmd_info->program_name);
+
+        path_result = search_app_in_path_win32(tmp.items, path_buf, path_buf_size);
 
         if (path_result.pss == PATH_SEARCH_PATH_BUF_TOO_SMALL) {
             char *new_buf = realloc(path_buf, path_result.required_path_size);
@@ -390,7 +396,7 @@ bool execute_external_command(Command_Info *cmd_info)
         case PATH_SEARCH_OK:
             if (!CreateProcessA(
                         path_result.app_path,
-                        cmd_info->cmdline_without_syntax.data,
+                        cmd_info->cmdline_without_syntax.items,
                         NULL,
                         NULL,
                         TRUE,
@@ -411,7 +417,7 @@ bool execute_external_command(Command_Info *cmd_info)
             fprintf(stderr, "search_app_in_path_win32: Could not resolve path\n");
             goto cleanup;
         case PATH_SEARCH_FILE_NOT_FOUND:
-            fprintf(stderr, "'%s': could not find file\n", cmd_info->program_name.data);
+            fprintf(stderr, "'%.*s': could not find file\n", (int)cmd_info->program_name.len, cmd_info->program_name.data);
             break;
         case PATH_SEARCH_PATH_BUF_TOO_SMALL:
         default:
@@ -421,7 +427,7 @@ bool execute_external_command(Command_Info *cmd_info)
     exit_status = true;
 
 cleanup:
-    free(tmp.data);
+    free(tmp.items);
     free(path_buf);
     if (stdin_file_handle) {
         CloseHandle(stdin_file_handle);
@@ -508,21 +514,21 @@ Handle_Builtin_Result handle_builtin(Command_Info *cmd_info)
         String tmp = {0};
         string_view_to_string(&tmp, cmd_info->args.items[0]);
 
-        if (!SetCurrentDirectory(tmp.data)) {
+        if (!SetCurrentDirectory(tmp.items)) {
             DWORD error = GetLastError();
 
             if (error != ERROR_PATH_NOT_FOUND && error != ERROR_FILE_NOT_FOUND) {
                 print_win32_error("SetCurrentDirectory", error);
-                free(tmp.data);
+                free(tmp.items);
                 return HANDLE_BUILTIN_ERROR;
             } else {
                 fprintf(stderr, "'%.*s': file not found\n", (int)cmd_info->args.items[0].len, cmd_info->args.items[0].data);
-                free(tmp.data);
+                free(tmp.items);
                 return HANDLE_BUILTIN_OK;
             }
         }
 
-        free(tmp.data);
+        free(tmp.items);
         return HANDLE_BUILTIN_OK;
     } else if (string_view_eq(cmd_info->program_name, string_view_from_strlit("pwd"))) {
         char *dir_buf = NULL;
@@ -566,22 +572,22 @@ Handle_Builtin_Result handle_builtin(Command_Info *cmd_info)
 
         string_append_cstr(&dir_string, "\\*");
 
-        if (cmd_info->flags.len
-                && string_view_eq(cmd_info->flags.items[0], string_view_from_strlit("-hidden"))) {
-            show_hidden = true;
+        for (size_t i = 0; i < cmd_info->flags.len; i++) {
+            if (string_view_eq(cmd_info->flags.items[i], string_view_from_strlit("-hidden"))) {
+                show_hidden = true;
+            }
         }
 
         WIN32_FIND_DATAA find_file_data;
 
-        HANDLE file_search_handle = FindFirstFileA(dir_string.data, &find_file_data);
+        HANDLE file_search_handle = FindFirstFileA(dir_string.items, &find_file_data);
         if (file_search_handle == INVALID_HANDLE_VALUE) {
             print_last_error("FindFirstFileA");
-            free(dir_string.data);
+            free(dir_string.items);
             return HANDLE_BUILTIN_ERROR;
         }
 
         do {
-            // TODO: add a flag to toggle hidden items
             if (!show_hidden) {
                 if (!strcmp(find_file_data.cFileName, ".") || !strcmp(find_file_data.cFileName, "..")) {
                     continue;
@@ -595,7 +601,6 @@ Handle_Builtin_Result handle_builtin(Command_Info *cmd_info)
             } else {
                 printf("%s\n", find_file_data.cFileName);
             }
-
         } while (FindNextFileA(file_search_handle, &find_file_data));
 
         DWORD error = GetLastError();
@@ -603,13 +608,13 @@ Handle_Builtin_Result handle_builtin(Command_Info *cmd_info)
             print_win32_error("FindNextFileA", error);
 
             FindClose(file_search_handle);
-            free(dir_string.data);
+            free(dir_string.items);
 
             return HANDLE_BUILTIN_ERROR;
         }
 
         FindClose(file_search_handle);
-        free(dir_string.data);
+        free(dir_string.items);
 
         return HANDLE_BUILTIN_OK;
     } else {
@@ -693,6 +698,110 @@ bool string_view_array_append(String_View_Array *sv_arr, String_View str_view)
     return true;
 }
 
+void pipe_append(Pipe *pipe, Command_Info *cmd_info)
+{
+    if (pipe->len >= pipe->cap) {
+        size_t new_cap = pipe->cap ? pipe->cap*2 : DEFAULT_PIPE_CAPACITY;
+        Command_Info *new_items = realloc(pipe->items, new_cap*sizeof *new_items);
+        if (!new_items) {
+            perror("realloc");
+            assert(false);
+        }
+        pipe->cap = new_cap;
+        pipe->items = new_items;
+    }
+    pipe->items[pipe->len++] = *cmd_info;
+}
+
+bool decompose_into_pipe(Pipe *pipe, const char *line)
+{
+    String_View tmp = {0};
+    Command_Info cmd_info = {0};
+
+    for (const char *p = line; *p; p++) {
+        if (!tmp.data) {
+            tmp.data = p;
+        }
+
+        if (*p == '|') {
+            cmd_info.cmdline = tmp;
+            if (!parse_command(&cmd_info)) {
+                fprintf(stderr, "Error: could not parse command\n");
+                return false;
+            }
+
+            pipe_append(pipe, &cmd_info);
+            tmp.data = NULL;
+            tmp.len = 0;
+
+            continue;
+        }
+
+        tmp.len++;
+    }
+
+    cmd_info.cmdline = tmp;
+    if (!parse_command(&cmd_info)) {
+        fprintf(stderr, "Error: could not parse command\n");
+        return false;
+    }
+
+    pipe_append(pipe, &cmd_info);
+
+    return true;
+}
+
+bool execute_pipe(Pipe *pipe)
+{
+    if (pipe->len == 1) {
+        return execute_external_command(&pipe->items[0]);
+    }
+
+    STARTUPINFOA si = {0};
+    si.cb = sizeof si;
+
+    STARTUPINFOA si2 = {0};
+    si2.cb = sizeof si2;
+
+    PROCESS_INFORMATION pi = {0};
+
+    SECURITY_ATTRIBUTES sa = {0};
+    sa.nLength = sizeof sa;
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+
+    HANDLE read_pipe, write_pipe;
+
+    for (size_t i = 0; i < pipe->len; i++) {
+        if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+            print_last_error("CreatePipe");
+            return false;
+        }
+
+        if (!CreateProcessA(
+                    path_result.app_path,
+                    cmd_info->cmdline_without_syntax.items,
+                    NULL,
+                    NULL,
+                    TRUE,
+                    0,
+                    NULL,
+                    NULL,
+                    &si,
+                    &pi)) {
+        }
+
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdInput = stdin_file_handle ? stdin_file_handle : GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = stdout_file_handle ? stdout_file_handle : GetStdHandle(STD_OUTPUT_HANDLE);
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    }
+
+    return true;
+}
+
+#ifndef RUN_TESTS
+
 int main(void)
 {
     int exit_status = 1;
@@ -715,6 +824,7 @@ int main(void)
 
     char buf[512];
     bool quit = false;
+    Pipe pipe = {0};
 
     printf("> ");
     while (!quit && fgets(buf, sizeof buf, stdin)) {
@@ -726,9 +836,22 @@ int main(void)
             buf_len--;
         }
 
+        if (!decompose_into_pipe(&pipe, buf)) {
+            fprintf(stderr, "Error: could not decompose into pipe\n");
+            goto cleanup;
+        }
+
+
+        /*
         cmd_info.cmdline = string_view_from_cstr(buf);
         if (!parse_command(&cmd_info)) {
             fprintf(stderr, "Error: could not parse command\n");
+            goto cleanup;
+        }
+        */
+
+        if (!execute_pipe(&pipe)) {
+            fprintf(stderr, "Error: could not execute pipe\n");
             goto cleanup;
         }
 
@@ -751,7 +874,7 @@ int main(void)
 
         //path_result = search_app_in_path(sa.items[0], path_dirs);
 
-        free(cmd_info.cmdline_without_syntax.data);
+        free(cmd_info.cmdline_without_syntax.items);
         printf("> ");
     }
 
@@ -769,3 +892,53 @@ cleanup:
 
     return exit_status;
 }
+
+#else
+
+void test_string_facilities()
+{
+    String_View sv = {0};
+
+    sv = string_view_from_parts("hello", 4);
+    assert(sv.len == 4);
+    assert(!memcmp(sv.data, "hell", sv.len));
+
+    sv = string_view_from_cstr("hello world");
+    assert(sv.len == 11);
+    assert(!memcmp(sv.data, "hello world", sv.len));
+
+    sv = string_view_from_cstr("hello\0world");
+    assert(sv.len == 5);
+    assert(!memcmp(sv.data, "hello", sv.len));
+
+    String tmp = {0};
+    sv = string_view_from_cstr("hello");
+    string_view_to_string(&tmp, sv);
+    assert(tmp.data == sv.data);
+    assert(tmp.len == sv.len);
+    assert(tmp.cap >= tmp.len);
+    free(tmp.data);
+
+    /*
+    void string_view_advance(String_View *str_view, size_t step);
+    bool string_view_eq(String_View str_view, String_View other);
+    String_View string_view_slice(String_View str_view, size_t start, size_t end);
+    String_View string_view_trim_left(String_View string_view);
+    String_View string_view_peek_till(String_View full, char till);
+    String_View string_view_take_word(String_View *full);
+    String_View string_view_peek_word(String_View full);
+    */
+}
+
+void test_parser()
+{
+}
+
+int main(void)
+{
+    test_string_facilities();
+    test_parser();
+    return 0;
+}
+
+#endif
